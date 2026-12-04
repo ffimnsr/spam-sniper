@@ -6,14 +6,14 @@
 import Foundation
 import SQLite3
 
-enum BlocklistDatabaseError: Error {
+nonisolated enum BlocklistDatabaseError: Error {
     case sharedContainerUnavailable
     case openDatabaseFailed
     case prepareFailed(String)
     case executionFailed(String)
 }
 
-struct BlocklistDatabaseSummary {
+nonisolated struct BlocklistDatabaseSummary {
     let totalEntries: Int
     let blocklistIDs: [String]
     let blocklistTitles: [String]
@@ -21,6 +21,8 @@ struct BlocklistDatabaseSummary {
     let syncedAt: Date?
     let importedRepoEntryCount: Int
     let excludedContactCount: Int
+    /// Stable fingerprint of the excluded-contact set used by the last import.
+    let excludedContactFingerprint: String
 
     init(
         totalEntries: Int,
@@ -29,7 +31,8 @@ struct BlocklistDatabaseSummary {
         source: String?,
         syncedAt: Date?,
         importedRepoEntryCount: Int = 0,
-        excludedContactCount: Int = 0
+        excludedContactCount: Int = 0,
+        excludedContactFingerprint: String = ""
     ) {
         self.totalEntries = totalEntries
         self.blocklistIDs = blocklistIDs
@@ -38,19 +41,39 @@ struct BlocklistDatabaseSummary {
         self.syncedAt = syncedAt
         self.importedRepoEntryCount = importedRepoEntryCount
         self.excludedContactCount = excludedContactCount
+        self.excludedContactFingerprint = excludedContactFingerprint
     }
 }
 
-struct BlocklistWriteMetadata {
+nonisolated struct BlocklistWriteMetadata {
     let blocklistIDs: [String]
     let blocklistTitles: [String]
     let source: String
     let syncedAt: Date
     let importedRepoEntryCount: Int
     let excludedContactCount: Int
+    let excludedContactFingerprint: String
 }
 
-enum BlocklistDatabase {
+/// Verified signature state persisted at import time so foreground refreshes can
+/// read the trust result from SQLite instead of re-downloading every blocklist.
+nonisolated struct BlocklistSignatureState {
+    let isVerified: Bool
+    let keyFingerprint: String?
+    let verifiedAt: Date?
+}
+
+/// A single lightweight row for the Call Directory extension.
+///
+/// Deliberately excludes `aliases_json`, `tags_json`, `notes`, and the source
+/// blocklist JSON columns so large feeds can be streamed without decoding them.
+struct BlocklistCallDirectoryRow: Equatable {
+    let phoneNumber: Int64
+    let displayName: String
+    let category: String
+}
+
+nonisolated enum BlocklistDatabase {
     static func initializeIfNeeded() throws {
         try withDatabase { database in
             try execute(
@@ -88,6 +111,18 @@ enum BlocklistDatabase {
                 CREATE TABLE IF NOT EXISTS metadata (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
+                );
+                """,
+                database: database
+            )
+
+            try execute(
+                """
+                CREATE TABLE IF NOT EXISTS http_cache (
+                    url TEXT PRIMARY KEY,
+                    etag TEXT,
+                    body BLOB NOT NULL,
+                    updated_at TEXT NOT NULL
                 );
                 """,
                 database: database
@@ -168,8 +203,10 @@ enum BlocklistDatabase {
     }
 
     private static func writeMetadata(_ metadata: BlocklistWriteMetadata, database: OpaquePointer?) throws {
-        try setMetadataValue(metadata.blocklistIDs.joined(separator: ","), forKey: "blocklist_ids", database: database)
-        try setMetadataValue(metadata.blocklistTitles.joined(separator: ","), forKey: "blocklist_titles", database: database)
+        let encoder = JSONEncoder()
+        // JSON keeps titles containing commas (or any other delimiter) intact.
+        try setMetadataValue(encodedJSON(metadata.blocklistIDs, using: encoder), forKey: "blocklist_ids", database: database)
+        try setMetadataValue(encodedJSON(metadata.blocklistTitles, using: encoder), forKey: "blocklist_titles", database: database)
         if let firstBlocklistID = metadata.blocklistIDs.first {
             try setMetadataValue(firstBlocklistID, forKey: "blocklist_id", database: database)
         }
@@ -177,14 +214,19 @@ enum BlocklistDatabase {
         try setMetadataValue(iso8601Formatter.string(from: metadata.syncedAt), forKey: "synced_at", database: database)
         try setMetadataValue(String(metadata.importedRepoEntryCount), forKey: "imported_repo_entry_count", database: database)
         try setMetadataValue(String(metadata.excludedContactCount), forKey: "excluded_contact_count", database: database)
+        try setMetadataValue(
+            metadata.excludedContactFingerprint,
+            forKey: "excluded_contact_fingerprint",
+            database: database
+        )
     }
 
     private static func encodedJSON(_ value: [String], using encoder: JSONEncoder) throws -> String {
         try String(data: encoder.encode(value), encoding: .utf8).unwrap()
     }
 
-    static func fetchSnapshot() throws -> BlocklistSnapshot {
-        try withDatabase { database in
+    static func fetchSnapshot(readOnly: Bool = false) throws -> BlocklistSnapshot {
+        try withDatabase(readOnly: readOnly) { database in
             let query =
             """
             SELECT phone_number, display_name, category, confidence, aliases_json, tags_json, notes
@@ -202,8 +244,15 @@ enum BlocklistDatabase {
             let decoder = JSONDecoder()
             var records: [BlockedNumberRecord] = []
 
-            while sqlite3_step(statement) == SQLITE_ROW {
-                records.append(try decodeRecord(from: statement, decoder: decoder))
+            while true {
+                let stepResult = sqlite3_step(statement)
+                if stepResult == SQLITE_ROW {
+                    records.append(try decodeRecord(from: statement, decoder: decoder))
+                } else if stepResult == SQLITE_DONE {
+                    break
+                } else {
+                    throw BlocklistDatabaseError.executionFailed(lastErrorMessage(from: database))
+                }
             }
 
             return BlocklistSnapshot(
@@ -227,10 +276,13 @@ enum BlocklistDatabase {
             defer { sqlite3_finalize(statement) }
 
             let totalEntries: Int
-            if sqlite3_step(statement) == SQLITE_ROW {
+            let countResult = sqlite3_step(statement)
+            if countResult == SQLITE_ROW {
                 totalEntries = Int(sqlite3_column_int(statement, 0))
-            } else {
+            } else if countResult == SQLITE_DONE {
                 totalEntries = 0
+            } else {
+                throw BlocklistDatabaseError.executionFailed(lastErrorMessage(from: database))
             }
 
             return BlocklistDatabaseSummary(
@@ -241,7 +293,133 @@ enum BlocklistDatabase {
                 syncedAt: metadataValue(forKey: "synced_at", database: database)
                     .flatMap { iso8601Formatter.date(from: $0) },
                 importedRepoEntryCount: Int(metadataValue(forKey: "imported_repo_entry_count", database: database) ?? "") ?? 0,
-                excludedContactCount: Int(metadataValue(forKey: "excluded_contact_count", database: database) ?? "") ?? 0
+                excludedContactCount: Int(metadataValue(forKey: "excluded_contact_count", database: database) ?? "") ?? 0,
+                excludedContactFingerprint: metadataValue(forKey: "excluded_contact_fingerprint", database: database) ?? ""
+            )
+        }
+    }
+
+    /// Streams the columns needed by the Call Directory extension straight out of
+    /// SQLite. Nothing is materialized beyond the current row, which keeps the
+    /// extension well under its Jetsam memory cap for 100k+ entry feeds.
+    static func streamCallDirectoryRows(
+        readOnly: Bool = false,
+        onReady: () throws -> Void = {},
+        emit: (BlocklistCallDirectoryRow) throws -> Void
+    ) throws {
+        try withDatabase(readOnly: readOnly) { database in
+            let query =
+            """
+            SELECT phone_number, display_name, category
+            FROM blocked_numbers
+            ORDER BY phone_number ASC;
+            """
+
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(database, query, -1, &statement, nil) == SQLITE_OK else {
+                throw BlocklistDatabaseError.prepareFailed(lastErrorMessage(from: database))
+            }
+            defer { sqlite3_finalize(statement) }
+
+            // Called after the statement is prepared but before any row is read,
+            // so callers only clear existing Call Directory entries once the
+            // database is known to be readable.
+            try onReady()
+
+            while true {
+                let stepResult = sqlite3_step(statement)
+                if stepResult == SQLITE_ROW {
+                    try emit(
+                        BlocklistCallDirectoryRow(
+                            phoneNumber: sqlite3_column_int64(statement, 0),
+                            displayName: sqliteString(from: statement, column: 1),
+                            category: sqliteString(from: statement, column: 2)
+                        )
+                    )
+                } else if stepResult == SQLITE_DONE {
+                    break
+                } else {
+                    throw BlocklistDatabaseError.executionFailed(lastErrorMessage(from: database))
+                }
+            }
+        }
+    }
+
+    /// Searches `blocked_numbers` in SQLite instead of decoding the whole table
+    /// in Swift. Candidate rows are capped so a very broad query cannot spike
+    /// memory; ranking and the final `limit` are applied by the caller.
+    static func searchRecords(matchingDigits queryDigits: String, candidateLimit: Int = 5_000) throws -> [BlockedNumberRecord] {
+        guard !queryDigits.isEmpty else {
+            return []
+        }
+
+        return try withDatabase { database in
+            let query =
+            """
+            SELECT phone_number, display_name, category, confidence, aliases_json, tags_json, notes,
+                   source_blocklist_ids_json, source_blocklist_titles_json
+            FROM blocked_numbers
+            WHERE CAST(phone_number AS TEXT) LIKE ? ESCAPE '\\'
+            ORDER BY phone_number ASC
+            LIMIT ?;
+            """
+
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(database, query, -1, &statement, nil) == SQLITE_OK else {
+                throw BlocklistDatabaseError.prepareFailed(lastErrorMessage(from: database))
+            }
+            defer { sqlite3_finalize(statement) }
+
+            let escapedDigits = queryDigits
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "%", with: "\\%")
+                .replacingOccurrences(of: "_", with: "\\_")
+            let pattern = "%\(escapedDigits)%"
+
+            sqlite3_bind_text(statement, 1, pattern, -1, transientDestructor)
+            sqlite3_bind_int(statement, 2, Int32(max(1, candidateLimit)))
+
+            let decoder = JSONDecoder()
+            var records: [BlockedNumberRecord] = []
+
+            while true {
+                let stepResult = sqlite3_step(statement)
+                if stepResult == SQLITE_ROW {
+                    records.append(try decodeRecord(from: statement, decoder: decoder))
+                } else if stepResult == SQLITE_DONE {
+                    break
+                } else {
+                    throw BlocklistDatabaseError.executionFailed(lastErrorMessage(from: database))
+                }
+            }
+
+            return records
+        }
+    }
+
+    static func persistSignatureState(keyFingerprint: String, verifiedAt: Date = Date()) throws {
+        try withDatabase { database in
+            try setMetadataValue("verified", forKey: "signature_status", database: database)
+            try setMetadataValue(keyFingerprint, forKey: "signature_key_fingerprint", database: database)
+            try setMetadataValue(
+                iso8601Formatter.string(from: verifiedAt),
+                forKey: "signature_verified_at",
+                database: database
+            )
+        }
+    }
+
+    static func signatureState() throws -> BlocklistSignatureState {
+        try withDatabase(readOnly: true) { database in
+            let status = metadataValue(forKey: "signature_status", database: database)
+            let fingerprint = metadataValue(forKey: "signature_key_fingerprint", database: database)
+            let verifiedAt = metadataValue(forKey: "signature_verified_at", database: database)
+                .flatMap { iso8601Formatter.date(from: $0) }
+
+            return BlocklistSignatureState(
+                isVerified: status == "verified" && !(fingerprint ?? "").isEmpty,
+                keyFingerprint: fingerprint,
+                verifiedAt: verifiedAt
             )
         }
     }

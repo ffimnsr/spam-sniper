@@ -49,15 +49,16 @@ enum ContactFilteringService {
         return currentPermissionState()
     }
     
-    static func loadSnapshot() async -> ContactFilterSnapshot {
+    static func loadSnapshot(selectedCountryCodes: [String] = []) async -> ContactFilterSnapshot {
         let state = currentPermissionState()
         
         guard state == .authorized || state == .limited else {
             return ContactFilterSnapshot(state: state, phoneNumbers: [])
         }
         
+        let callingCodes = countryCallingCodes(selectedCountryCodes: selectedCountryCodes)
         let phoneNumbersResult: Result<Set<Int64>, Error> = await Task.detached(priority: .userInitiated) {
-            fetchPhoneNumbers()
+            fetchPhoneNumbers(countryCallingCodes: callingCodes)
         }.value
         
         switch phoneNumbersResult {
@@ -76,7 +77,28 @@ enum ContactFilteringService {
         }
     }
     
-    private nonisolated static func fetchPhoneNumbers() -> Result<Set<Int64>, Error> {
+    /// Calling codes that local-format contacts may be missing: the device's
+    /// current region plus the regions of the selected blocklists.
+    private static func countryCallingCodes(selectedCountryCodes: [String]) -> [String] {
+        var callingCodes: [String] = []
+        var seen = Set<String>()
+        
+        func append(_ callingCode: String?) {
+            guard let callingCode, !callingCode.isEmpty, seen.insert(callingCode).inserted else {
+                return
+            }
+            callingCodes.append(callingCode)
+        }
+        
+        append(CountryCallingCodes.callingCode(forRegionCode: Locale.current.region?.identifier ?? ""))
+        for countryCode in selectedCountryCodes {
+            append(CountryCallingCodes.callingCode(forRegionCode: countryCode))
+        }
+        
+        return callingCodes
+    }
+    
+    private nonisolated static func fetchPhoneNumbers(countryCallingCodes: [String]) -> Result<Set<Int64>, Error> {
         let store = CNContactStore()
         let keys: [CNKeyDescriptor] = [CNContactPhoneNumbersKey as CNKeyDescriptor]
         let request = CNContactFetchRequest(keysToFetch: keys)
@@ -85,10 +107,12 @@ enum ContactFilteringService {
         do {
             try store.enumerateContacts(with: request) { contact, _ in
                 for phone in contact.phoneNumbers {
-                    let digits = phone.value.stringValue.filter(\.isNumber)
-                    if let value = Int64(digits), value > 0 {
-                        collected.insert(value)
-                    }
+                    collected.formUnion(
+                        PhoneNumberNormalizer.normalizedContactCandidates(
+                            from: phone.value.stringValue,
+                            countryCallingCodes: countryCallingCodes
+                        )
+                    )
                 }
             }
             

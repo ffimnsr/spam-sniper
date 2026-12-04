@@ -24,6 +24,26 @@ struct BlocklistSearchView: View {
     var palette: AppPalette { AppPalette(colorScheme: colorScheme) }
     var trimmedQuery: String { model.numberSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    private func personalListSyncWarning(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "icloud.slash")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.orange)
+
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(.orange.opacity(0.35), lineWidth: 1)
+        }
+    }
+
     var body: some View {
         GeometryReader { proxy in
             ZStack {
@@ -35,6 +55,10 @@ struct BlocklistSearchView: View {
                 ScrollView {
                     VStack(spacing: 16) {
                         searchPanel
+
+                        if let warning = model.personalBlocklistSyncWarning {
+                            personalListSyncWarning(warning)
+                        }
 
                         if showsCenteredResultsPanel {
                             Spacer(minLength: 0)

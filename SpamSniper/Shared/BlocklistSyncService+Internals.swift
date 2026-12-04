@@ -3,6 +3,7 @@
 //  SpamSniper
 //
 
+import CryptoKit
 import Foundation
 
 extension BlocklistSyncService {
@@ -116,31 +117,52 @@ extension BlocklistSyncService {
     }
 
     static func currentPublicKeyData() async throws -> Data {
-        if let repositoryURL {
-            return try await fetchVerifiedRepositoryContext(from: repositoryURL).publicKeyData
-        }
-
-        return try bundledTrustedPublicKeyData()
+        try await currentPublicKeyContext().data
     }
 
-    static func loadDocument(for selection: StoredBlocklistSelection) async throws -> BlocklistDocument {
+    /// Public key used to verify blocklists, plus its fingerprint so the trust
+    /// result can be persisted alongside imported data.
+    static func currentPublicKeyContext() async throws -> (data: Data, fingerprint: String) {
+        if let repositoryURL {
+            let context = try await fetchVerifiedRepositoryContext(from: repositoryURL)
+            return (context.publicKeyData, context.publicKeyFingerprint)
+        }
+
+        let data = try bundledTrustedPublicKeyData()
+        return (data, try BlocklistSignatureVerifier.fingerprint(of: data))
+    }
+
+    struct LoadedBlocklistDocument {
+        let document: BlocklistDocument
+        /// `true` when both the document and its signature returned `304`.
+        let wasNotModified: Bool
+    }
+
+    static func loadDocument(
+        for selection: StoredBlocklistSelection,
+        publicKeyData: Data
+    ) async throws -> LoadedBlocklistDocument {
         guard let remoteURL = selection.resolvedDocumentURL else {
             throw BlocklistSyncServiceError.remoteBlocklistUnavailable(selection.title)
         }
 
         do {
-            let data = try await fetchRemoteData(from: remoteURL)
+            let documentResponse = try await fetchRemoteDataResponse(from: remoteURL)
             guard let signatureURL = selection.resolvedSignatureURL else {
                 throw BlocklistSyncServiceError.blocklistSignatureUnavailable(selection.title)
             }
 
-            let signatureData = try await fetchRemoteData(from: signatureURL)
+            let signatureResponse = try await fetchRemoteDataResponse(from: signatureURL)
             try BlocklistSignatureVerifier.verifyDetachedSignature(
-                signedData: data,
-                signatureData: signatureData,
-                publicKeyData: try await currentPublicKeyData()
+                signedData: documentResponse.data,
+                signatureData: signatureResponse.data,
+                publicKeyData: publicKeyData
             )
-            return try decoder.decode(BlocklistDocument.self, from: data)
+
+            return LoadedBlocklistDocument(
+                document: try decoder.decode(BlocklistDocument.self, from: documentResponse.data),
+                wasNotModified: documentResponse.isNotModified && signatureResponse.isNotModified
+            )
         } catch let error as BlocklistSyncServiceError {
             throw error
         } catch is BlocklistSignatureVerifierError {
@@ -308,7 +330,20 @@ extension BlocklistSyncService {
 
     static let decoder = JSONDecoder()
 
-    static let session: URLSession = {
+    /// Stable fingerprint of the contact numbers excluded from the last import.
+    /// Used to decide whether a `304 Not Modified` refresh still needs to rebuild.
+    static func contactFingerprint(_ numbers: Set<Int64>) -> String {
+        guard !numbers.isEmpty else {
+            return ""
+        }
+
+        let joined = numbers.sorted().map(String.init).joined(separator: ",")
+        return SHA256.hash(data: Data(joined.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+    }
+
+    nonisolated(unsafe) static var session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 8
         configuration.timeoutIntervalForResource = 12
@@ -316,8 +351,62 @@ extension BlocklistSyncService {
         return URLSession(configuration: configuration)
     }()
 
+    struct RemoteDataResponse {
+        let data: Data
+        /// `true` when the server answered `304 Not Modified` and `data` came
+        /// from the local HTTP cache.
+        let isNotModified: Bool
+    }
+
     static func fetchRemoteData(from url: URL) async throws -> Data {
-        let (data, response) = try await session.data(from: url)
+        try await fetchRemoteDataResponse(from: url).data
+    }
+
+    /// Conditional GET with a persistent per-URL HTTP cache. Sends
+    /// `If-None-Match` when an `ETag` is known and reuses the cached body on
+    /// `304` responses.
+    static func fetchRemoteDataResponse(from url: URL) async throws -> RemoteDataResponse {
+        let cached = try? BlocklistDatabase.cachedHTTPResponse(for: url)
+
+        var request = URLRequest(url: url)
+        if let etag = cached?.etag, !etag.isEmpty {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+
+        let (data, response) = try await session.data(for: request)
+
+        if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 304 {
+            if let cached {
+                return RemoteDataResponse(data: cached.body, isNotModified: true)
+            }
+
+            // An ETag without a cached body (for example an interrupted write):
+            // fall back to an unconditional request so callers still get data.
+            let (fallbackData, fallbackResponse) = try await session.data(from: url)
+            try validateHTTPResponse(fallbackResponse, for: url)
+            if let fallbackHTTP = fallbackResponse as? HTTPURLResponse {
+                try? BlocklistDatabase.storeHTTPResponse(
+                    url: url,
+                    etag: fallbackHTTP.value(forHTTPHeaderField: "ETag"),
+                    body: fallbackData
+                )
+            }
+            return RemoteDataResponse(data: fallbackData, isNotModified: false)
+        }
+
+        try validateHTTPResponse(response, for: url)
+        if let httpResponse = response as? HTTPURLResponse {
+            try? BlocklistDatabase.storeHTTPResponse(
+                url: url,
+                etag: httpResponse.value(forHTTPHeaderField: "ETag"),
+                body: data
+            )
+        }
+
+        return RemoteDataResponse(data: data, isNotModified: false)
+    }
+
+    private static func validateHTTPResponse(_ response: URLResponse, for url: URL) throws {
         guard let httpResponse = response as? HTTPURLResponse,
               200..<300 ~= httpResponse.statusCode else {
             if url.pathExtension == "asc" {
@@ -332,8 +421,6 @@ extension BlocklistSyncService {
 
             throw URLError(.badServerResponse)
         }
-
-        return data
     }
 
     static let defaultRepositoryURL = URL(

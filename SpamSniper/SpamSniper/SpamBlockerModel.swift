@@ -109,9 +109,12 @@ final class SpamBlockerModel {
 
     /// All personal entries; updated whenever the store changes.
     var personalEntries: [PersonalBlocklistEntry] = PersonalBlocklistStore.shared.entries
+    /// iCloud warning for the personal list, e.g. when it exceeds the KV size cap.
+    var personalBlocklistSyncWarning: String? = PersonalBlocklistStore.shared.syncWarning
 
     func refreshPersonalEntries() {
         personalEntries = personalBlocklistStore.entries
+        personalBlocklistSyncWarning = personalBlocklistStore.syncWarning
     }
 
     func refresh() async {

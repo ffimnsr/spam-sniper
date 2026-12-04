@@ -5,7 +5,7 @@
 
 import Foundation
 
-enum ProtectionMode: String, Codable, CaseIterable {
+nonisolated enum ProtectionMode: String, Codable, CaseIterable {
     case block
     case labelOnly
 
@@ -28,7 +28,7 @@ enum ProtectionMode: String, Codable, CaseIterable {
     }
 }
 
-enum EffectiveNumberAction: String, Codable {
+nonisolated enum EffectiveNumberAction: String, Codable {
     case block
     case identify
 
@@ -42,7 +42,7 @@ enum EffectiveNumberAction: String, Codable {
     }
 }
 
-struct BlocklistDocument: Decodable {
+nonisolated struct BlocklistDocument: Decodable {
     let source: String
     let entries: [BlocklistEntryDocument]
 
@@ -52,7 +52,7 @@ struct BlocklistDocument: Decodable {
     }
 }
 
-struct BlocklistEntryDocument: Decodable {
+nonisolated struct BlocklistEntryDocument: Decodable {
     let phoneNumberE164: String
     let displayName: String
     let category: String
@@ -72,7 +72,7 @@ struct BlocklistEntryDocument: Decodable {
     }
 }
 
-struct BlockedNumberRecord: Identifiable, Equatable {
+nonisolated struct BlockedNumberRecord: Identifiable, Equatable {
     let phoneNumber: Int64
     let displayName: String
     let category: String
@@ -138,7 +138,7 @@ struct BlockedNumberRecord: Identifiable, Equatable {
     }
 }
 
-struct BlockedNumberSearchResult: Identifiable, Equatable {
+nonisolated struct BlockedNumberSearchResult: Identifiable, Equatable {
     let record: BlockedNumberRecord
     let matchedDigits: String
     let matchKind: MatchKind
@@ -183,7 +183,7 @@ struct BlockedNumberSearchResult: Identifiable, Equatable {
     }
 }
 
-struct BlocklistSnapshot {
+nonisolated struct BlocklistSnapshot {
     let records: [BlockedNumberRecord]
     let blocklistIDs: [String]
     let blocklistTitles: [String]

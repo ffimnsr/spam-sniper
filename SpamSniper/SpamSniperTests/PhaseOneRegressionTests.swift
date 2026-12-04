@@ -1,3 +1,6 @@
+import CallKit
+import Contacts
+import SQLite3
 import XCTest
 @testable import SpamSniper
 
@@ -39,6 +42,172 @@ final class PhaseOneRegressionTests: XCTestCase {
         let referenceDate = Date(timeIntervalSince1970: 60 * 60 * 24 * 4)
         let snapshot = SyncDiagnosticsSnapshot(lastSuccessfulSyncAt: Date(timeIntervalSince1970: 0))
         XCTAssertEqual(snapshot.health(relativeTo: referenceDate), .stale)
+    }
+
+    // MARK: - Issue 1: Contact number normalization
+
+    func testCountryCallingCodesResolveDeviceAndRepositoryRegions() {
+        XCTAssertEqual(CountryCallingCodes.callingCode(forRegionCode: "PH"), "63")
+        XCTAssertEqual(CountryCallingCodes.callingCode(forRegionCode: "US"), "1")
+        XCTAssertEqual(CountryCallingCodes.callingCode(forRegionCode: "GB"), "44")
+        XCTAssertEqual(CountryCallingCodes.callingCode(forRegionCode: "UK"), "44")
+        XCTAssertNil(CountryCallingCodes.callingCode(forRegionCode: ""))
+    }
+
+    func testContactNormalizationKeepsExactE164NumberIntact() {
+        let candidates = PhoneNumberNormalizer.normalizedContactCandidates(
+            from: "+63 (917) 123-4567",
+            countryCallingCodes: ["63"]
+        )
+
+        XCTAssertEqual(candidates, [639_171_234_567])
+    }
+
+    func testContactNormalizationExpandsPhilippineLocalFormat() {
+        let candidates = PhoneNumberNormalizer.normalizedContactCandidates(
+            from: "0917 123 4567",
+            countryCallingCodes: ["63"]
+        )
+
+        XCTAssertTrue(candidates.contains(639_171_234_567))
+    }
+
+    func testContactNormalizationExpandsUnitedStatesLocalFormat() {
+        let candidates = PhoneNumberNormalizer.normalizedContactCandidates(
+            from: "(408) 555-1234",
+            countryCallingCodes: ["1"]
+        )
+
+        XCTAssertTrue(candidates.contains(14_085_551_234))
+    }
+
+    func testContactNormalizationExpandsUnitedKingdomLocalFormat() {
+        let candidates = PhoneNumberNormalizer.normalizedContactCandidates(
+            from: "07700 900123",
+            countryCallingCodes: ["44"]
+        )
+
+        XCTAssertTrue(candidates.contains(447_700_900_123))
+    }
+
+    func testContactNormalizationHandlesDoubleZeroInternationalPrefix() {
+        let candidates = PhoneNumberNormalizer.normalizedContactCandidates(
+            from: "00639171234567",
+            countryCallingCodes: []
+        )
+
+        XCTAssertEqual(candidates, [639_171_234_567])
+    }
+
+    func testContactNormalizationHandlesZeroElevenInternationalPrefix() {
+        let candidates = PhoneNumberNormalizer.normalizedContactCandidates(
+            from: "011639171234567",
+            countryCallingCodes: []
+        )
+
+        XCTAssertEqual(candidates, [639_171_234_567])
+    }
+
+    // MARK: - Issue 2: Database read failure handling
+
+    func testReadOnlySnapshotThrowsInsteadOfReturningEmptyEntriesWhenDatabaseIsLocked() throws {
+        do {
+            try BlocklistDatabase.initializeIfNeeded()
+        } catch BlocklistDatabaseError.sharedContainerUnavailable {
+            throw XCTSkip("The shared app group container is unavailable in this test environment.")
+        }
+
+        guard let databaseURL = try? BlocklistDatabase.databaseURL else {
+            throw XCTSkip("The shared database URL is unavailable in this test environment.")
+        }
+
+        var lockDatabase: OpaquePointer?
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
+        guard sqlite3_open_v2(databaseURL.path, &lockDatabase, flags, nil) == SQLITE_OK else {
+            throw XCTSkip("Could not open the shared database for the concurrency regression test.")
+        }
+        defer {
+            sqlite3_exec(lockDatabase, "ROLLBACK;", nil, nil, nil)
+            sqlite3_close(lockDatabase)
+        }
+
+        guard sqlite3_exec(lockDatabase, "PRAGMA locking_mode=EXCLUSIVE;", nil, nil, nil) == SQLITE_OK,
+              sqlite3_exec(lockDatabase, "BEGIN EXCLUSIVE;", nil, nil, nil) == SQLITE_OK else {
+            throw XCTSkip("Could not acquire an exclusive database lock.")
+        }
+
+        XCTAssertThrowsError(try BlocklistSyncService.fetchEffectiveSnapshot(readOnly: true))
+    }
+
+    // MARK: - Issue 3: Combined entry provenance
+
+    func testCombinedEntriesPreserveRepositoryBlocklistProvenance() throws {
+        let snapshot = try EffectiveBlocklistComposer.compose(
+            repositorySnapshot: BlocklistSnapshot(
+                records: [
+                    BlockedNumberRecord(
+                        phoneNumber: 639_171_234_567,
+                        displayName: "Repository Label",
+                        category: "Spam",
+                        confidence: "high",
+                        aliases: [],
+                        tags: [],
+                        notes: "Repository note",
+                        sourceBlocklistIDs: ["PH/community-core"],
+                        sourceBlocklistTitles: ["Philippines Community Core"]
+                    )
+                ],
+                blocklistIDs: ["PH/community-core"],
+                blocklistTitles: ["Philippines Community Core"],
+                source: "Community Repo",
+                syncedAt: nil
+            ),
+            personalEntries: [
+                PersonalBlocklistEntry(
+                    phoneNumber: 639_171_234_567,
+                    displayName: "Personal Label"
+                )
+            ]
+        )
+
+        let entry = try XCTUnwrap(snapshot.entries.first)
+        XCTAssertEqual(entry.source, .combined)
+        XCTAssertEqual(entry.record.sourceBlocklistIDs, ["PH/community-core"])
+        XCTAssertEqual(entry.record.sourceBlocklistTitles, ["Philippines Community Core"])
+    }
+
+    // MARK: - Issue 4: Error messages when Contacts are denied
+
+    func testUserFacingMessageDoesNotMaskCallKitErrorWhenContactsAreDenied() {
+        let error = NSError(domain: CXErrorDomainCallDirectoryManager, code: 1)
+        let message = SpamBlockerModel.userFacingMessage(
+            for: error,
+            contactsPermissionState: .denied
+        )
+
+        XCTAssertTrue(message.contains("Call Blocking & Identification"))
+        XCTAssertFalse(message.contains("Contacts access is turned off"))
+    }
+
+    func testUserFacingMessageFallsBackToGenericErrorWhenContactsAreDenied() {
+        let error = NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet)
+        let message = SpamBlockerModel.userFacingMessage(
+            for: error,
+            contactsPermissionState: .denied
+        )
+
+        XCTAssertFalse(message.contains("Contacts access is turned off"))
+        XCTAssertTrue(message.contains("could not finish setup"))
+    }
+
+    func testUserFacingMessageStillExplainsDeniedContactsForContactsErrors() {
+        let error = NSError(domain: CNErrorDomain, code: 1)
+        let message = SpamBlockerModel.userFacingMessage(
+            for: error,
+            contactsPermissionState: .denied
+        )
+
+        XCTAssertTrue(message.contains("Contacts access is turned off"))
     }
 }
 

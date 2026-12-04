@@ -295,7 +295,9 @@ extension SpamBlockerModel {
 
     func syncSelections(_ selections: [BlocklistCatalogEntry]) async throws {
         let selectedEntries = storedSelections(for: selections)
-        let contactNumbers = await contactNumbersForSync()
+        let contactNumbers = await contactNumbersForSync(
+            selectedCountryCodes: selectedEntries.map(\.countryCode)
+        )
 
         try await BlocklistSyncService.refreshNow(
             using: selectedEntries,
@@ -320,12 +322,14 @@ extension SpamBlockerModel {
         extensionStatus = try await fetchExtensionStatus()
     }
 
-    func contactNumbersForSync() async -> Set<Int64> {
+    func contactNumbersForSync(selectedCountryCodes: [String] = []) async -> Set<Int64> {
         let shouldExcludeContacts = contactsPermissionState == .authorized || contactsPermissionState == .limited
         guard shouldExcludeContacts else {
             return []
         }
 
-        return await ContactFilteringService.loadSnapshot().phoneNumbers
+        return await ContactFilteringService.loadSnapshot(
+            selectedCountryCodes: selectedCountryCodes
+        ).phoneNumbers
     }
 }

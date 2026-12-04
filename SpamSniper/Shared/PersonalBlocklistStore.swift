@@ -19,6 +19,32 @@ struct PersonalBlocklistImportResult {
     let finalTotalCount: Int
 }
 
+/// Outcome of the most recent personal-list persistence attempt.
+///
+/// `NSUbiquitousKeyValueStore` values are capped at 1 MB, so the store keeps the
+/// list locally and surfaces a warning instead of silently failing to sync.
+nonisolated enum PersonalBlocklistSyncState: Equatable {
+    case synced
+    /// Entries are stored locally; iCloud Key-Value storage is unavailable.
+    case localOnly
+    /// The encoded list is larger than the iCloud Key-Value value limit.
+    case payloadTooLarge(bytes: Int)
+
+    var warning: String? {
+        switch self {
+        case .synced, .localOnly:
+            return nil
+        case let .payloadTooLarge(bytes):
+            let megabytes = Double(bytes) / 1_000_000
+            return String(
+                format: "Your personal list is %.1f MB, above iCloud's 1 MB sync limit. "
+                    + "It is saved on this device but will not sync to your other devices.",
+                megabytes
+            )
+        }
+    }
+}
+
 enum PersonalBlocklistTransferError: LocalizedError {
     case emptyFile
     case invalidLine(lineNumber: Int)
@@ -37,7 +63,7 @@ enum PersonalBlocklistTransferError: LocalizedError {
 }
 
 /// A single entry in the user's personal blocklist.
-struct PersonalBlocklistEntry: Codable, Identifiable, Equatable {
+nonisolated struct PersonalBlocklistEntry: Codable, Identifiable, Equatable {
     /// Stable UUID string – never changes after creation.
     let id: String
     /// E.164-normalized phone number stored as a raw digit string (no leading "+").
@@ -95,8 +121,13 @@ extension PersonalBlocklistEntry {
 /// Primary storage: `NSUbiquitousKeyValueStore` (iCloud KV).
 /// Shared local fallback: app-group `UserDefaults` so the app and extension stay in sync without iCloud.
 /// Call `startObserving()` once per app launch to receive remote-change notifications.
-final class PersonalBlocklistStore {
+///
+/// Reads and writes are safe from background work: the decoded-entry cache and
+/// sync state are lock-protected and the backing stores are thread-safe.
+nonisolated final class PersonalBlocklistStore: @unchecked Sendable {
     static let shared = PersonalBlocklistStore()
+    /// Values published by `NSUbiquitousKeyValueStore` cannot exceed 1 MB.
+    static let iCloudValueLimitBytes = 1_000_000
 
     // MARK: Private
 
@@ -106,7 +137,7 @@ final class PersonalBlocklistStore {
     private let legacyLocal = UserDefaults.standard
     /// `nil` when iCloud KV should not be touched (tests/extensions) or when iCloud is unavailable.
     /// Access only via `iCloudStore` which checks availability lazily.
-    private lazy var iCloudStore: NSUbiquitousKeyValueStore? = {
+    nonisolated(unsafe) private lazy var iCloudStore: NSUbiquitousKeyValueStore? = {
         // NSUbiquitousKeyValueStore.default will crash ("BUG IN CLIENT OF KVS")
         // when the ubiquity-kvstore-identifier entitlement is missing. Unit tests and
         // the Call Directory extension must use only the shared app-group fallback.
@@ -130,6 +161,8 @@ final class PersonalBlocklistStore {
     /// storage on every read is avoided.
     private let cacheLock = NSLock()
     private var cachedEntries: [PersonalBlocklistEntry]?
+    private let stateLock = NSLock()
+    private var storedSyncState: PersonalBlocklistSyncState = .localOnly
 
     private init() {
         encoder.dateEncodingStrategy = .iso8601
@@ -145,6 +178,18 @@ final class PersonalBlocklistStore {
         set { save(newValue) }
     }
 
+    /// Result of the most recent local/iCloud persistence attempt.
+    var syncState: PersonalBlocklistSyncState {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return storedSyncState
+    }
+
+    /// User-facing warning when iCloud sync could not keep up, otherwise `nil`.
+    var syncWarning: String? {
+        syncState.warning
+    }
+
     /// Begin listening for iCloud remote changes. Call once on app launch.
     func startObserving() {
         guard let store = iCloudStore, !isObserving else { return }
@@ -156,7 +201,7 @@ final class PersonalBlocklistStore {
             object: store
         )
         store.synchronize()
-        mirrorICloudEntriesToLocalStore()
+        mergeICloudEntriesWithLocalStore()
     }
 
     /// Add a new entry. Returns `false` if the number already exists.
@@ -335,11 +380,21 @@ final class PersonalBlocklistStore {
         guard let data = try? encoder.encode(entries) else { return }
 
         setCachedEntries(entries)
-        if let store = iCloudStore {
-            store.set(data, forKey: storeKey)
-            store.synchronize()
-        }
         local.set(data, forKey: storeKey)
+
+        guard let store = iCloudStore else {
+            setSyncState(.localOnly)
+            return
+        }
+
+        guard data.count <= Self.iCloudValueLimitBytes else {
+            setSyncState(.payloadTooLarge(bytes: data.count))
+            return
+        }
+
+        store.set(data, forKey: storeKey)
+        store.synchronize()
+        setSyncState(.synced)
     }
 
     private func cachedEntriesLocked() -> [PersonalBlocklistEntry]? {
@@ -360,8 +415,14 @@ final class PersonalBlocklistStore {
         cachedEntries = nil
     }
 
+    private func setSyncState(_ state: PersonalBlocklistSyncState) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        storedSyncState = state
+    }
+
     @objc private func iCloudDidChange(_ notification: Notification) {
-        mirrorICloudEntriesToLocalStore()
+        mergeICloudEntriesWithLocalStore()
         // Notify observers that the store changed so @Observable models can refresh.
         NotificationCenter.default.post(name: .personalBlocklistStoreDidChange, object: nil)
     }
@@ -376,16 +437,70 @@ final class PersonalBlocklistStore {
         local.set(legacyData, forKey: storeKey)
     }
 
-    private func mirrorICloudEntriesToLocalStore() {
-        guard let store = iCloudStore else { return }
-
-        if let data = store.data(forKey: storeKey) {
-            local.set(data, forKey: storeKey)
-        } else {
-            local.removeObject(forKey: storeKey)
+    /// Merges iCloud and local entries by `(phoneNumber, updatedAt)` instead of
+    /// letting whichever side wrote last wipe out the other device's edits.
+    private func mergeICloudEntriesWithLocalStore() {
+        guard let store = iCloudStore else {
+            setSyncState(.localOnly)
+            return
         }
 
+        let remoteEntries = decodeEntries(store.data(forKey: storeKey))
+        let localEntries = decodeEntries(local.data(forKey: storeKey))
+        let mergedEntries = Self.mergedEntries(localEntries, with: remoteEntries)
+
+        guard let mergedData = try? encoder.encode(mergedEntries) else { return }
+        local.set(mergedData, forKey: storeKey)
         invalidateCachedEntries()
+
+        guard mergedEntries != remoteEntries else { return }
+
+        guard mergedData.count <= Self.iCloudValueLimitBytes else {
+            setSyncState(.payloadTooLarge(bytes: mergedData.count))
+            return
+        }
+
+        store.set(mergedData, forKey: storeKey)
+        store.synchronize()
+        setSyncState(.synced)
+    }
+
+    private func decodeEntries(_ data: Data?) -> [PersonalBlocklistEntry] {
+        guard let data,
+              let decoded = try? decoder.decode([PersonalBlocklistEntry].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    /// Per-number newest-wins merge. Ties keep the local entry so a device with
+    /// an equal timestamp is never overwritten by a stale iCloud echo.
+    static func mergedEntries(
+        _ localEntries: [PersonalBlocklistEntry],
+        with remoteEntries: [PersonalBlocklistEntry]
+    ) -> [PersonalBlocklistEntry] {
+        var entriesByNumber: [Int64: PersonalBlocklistEntry] = [:]
+
+        for entry in remoteEntries {
+            if let existing = entriesByNumber[entry.phoneNumber], existing.updatedAt >= entry.updatedAt {
+                continue
+            }
+            entriesByNumber[entry.phoneNumber] = entry
+        }
+
+        for entry in localEntries {
+            if let existing = entriesByNumber[entry.phoneNumber], existing.updatedAt > entry.updatedAt {
+                continue
+            }
+            entriesByNumber[entry.phoneNumber] = entry
+        }
+
+        return entriesByNumber.values.sorted { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt {
+                return lhs.updatedAt > rhs.updatedAt
+            }
+            return lhs.createdAt > rhs.createdAt
+        }
     }
 
     private static var isRunningUnitTests: Bool {
@@ -397,11 +512,11 @@ final class PersonalBlocklistStore {
     }
 }
 
-extension Notification.Name {
+nonisolated extension Notification.Name {
     static let personalBlocklistStoreDidChange = Notification.Name("personalBlocklistStoreDidChange")
 }
 
-private struct PersonalBlocklistTransferRecord: Codable {
+nonisolated private struct PersonalBlocklistTransferRecord: Codable {
     let id: String?
     let phoneNumber: String
     let displayName: String?

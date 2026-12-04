@@ -6,20 +6,36 @@
 import Foundation
 import SQLite3
 
-extension BlocklistDatabase {
-    static func withDatabase<T>(_ operation: (OpaquePointer?) throws -> T) throws -> T {
-        try initializeFileSystemIfNeeded()
+nonisolated extension BlocklistDatabase {
+    static func withDatabase<T>(
+        readOnly: Bool = false,
+        _ operation: (OpaquePointer?) throws -> T
+    ) throws -> T {
+        if !readOnly {
+            try initializeFileSystemIfNeeded()
+        }
         let url = try databaseURL
 
         var database: OpaquePointer?
-        let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
+        let flags = readOnly
+            ? SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
+            : SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
         guard sqlite3_open_v2(url.path, &database, flags, nil) == SQLITE_OK else {
+            if let database {
+                sqlite3_close(database)
+            }
             throw BlocklistDatabaseError.openDatabaseFailed
         }
         defer { sqlite3_close(database) }
 
-        try execute("PRAGMA journal_mode=WAL;", database: database)
-        try execute("PRAGMA synchronous=NORMAL;", database: database)
+        // Wait for a concurrent writer instead of failing the whole read with
+        // SQLITE_BUSY. This also applies to the read-only extension connection.
+        try execute("PRAGMA busy_timeout = 3000;", database: database)
+
+        if !readOnly {
+            try execute("PRAGMA journal_mode=WAL;", database: database)
+            try execute("PRAGMA synchronous=NORMAL;", database: database)
+        }
 
         return try operation(database)
     }
@@ -124,6 +140,15 @@ extension BlocklistDatabase {
                 continue
             }
 
+            if let data = rawValue.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode([String].self, from: data) {
+                return decoded
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+            }
+
+            // Legacy rows stored comma-joined strings. Keep reading them until
+            // the next sync rewrites the metadata as a JSON array.
             return rawValue
                 .split(separator: ",")
                 .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -174,10 +199,10 @@ extension BlocklistDatabase {
     }
 
     static let transientDestructor = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-    static let iso8601Formatter = ISO8601DateFormatter()
+    nonisolated(unsafe) static let iso8601Formatter = ISO8601DateFormatter()
 }
 
-extension Optional {
+nonisolated extension Optional {
     func unwrap() throws -> Wrapped {
         guard let self else {
             throw BlocklistDatabaseError.executionFailed("Unexpected nil while encoding blocklist data")

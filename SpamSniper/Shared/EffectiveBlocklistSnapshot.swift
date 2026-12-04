@@ -1,6 +1,6 @@
 import Foundation
 
-struct EffectiveBlockedNumber: Identifiable, Equatable {
+nonisolated struct EffectiveBlockedNumber: Identifiable, Equatable {
     let record: BlockedNumberRecord
     let personalEntry: PersonalBlocklistEntry?
     let source: BlockedNumberSearchResult.ResultSource
@@ -30,7 +30,7 @@ struct EffectiveBlockedNumber: Identifiable, Equatable {
 /// iOS expects blocking and identification entries to be added in one
 /// ascending phone-number sequence, so the payload is pre-sorted across
 /// both kinds instead of being emitted in two separate loops.
-struct CallDirectoryEntry: Equatable {
+nonisolated struct CallDirectoryEntry: Equatable {
     enum Kind: Equatable {
         case blocking
         case identification(label: String)
@@ -40,7 +40,7 @@ struct CallDirectoryEntry: Equatable {
     let kind: Kind
 }
 
-struct EffectiveBlocklistSnapshot {
+nonisolated struct EffectiveBlocklistSnapshot {
     let entries: [EffectiveBlockedNumber]
     let blocklistIDs: [String]
     let blocklistTitles: [String]
@@ -113,15 +113,15 @@ struct EffectiveBlocklistSnapshot {
     }
 }
 
-struct EffectiveBlocklistSearchResponse {
+nonisolated struct EffectiveBlocklistSearchResponse {
     let queryDigits: String
     let results: [BlockedNumberSearchResult]
 }
 
 enum EffectiveBlocklistComposer {
-    static func fetchSnapshot() throws -> EffectiveBlocklistSnapshot {
+    static func fetchSnapshot(readOnly: Bool = false) throws -> EffectiveBlocklistSnapshot {
         try compose(
-            repositorySnapshot: BlocklistSyncService.fetchSnapshot(),
+            repositorySnapshot: BlocklistSyncService.fetchSnapshot(readOnly: readOnly),
             personalEntries: PersonalBlocklistStore.shared.entries
         )
     }
@@ -131,17 +131,7 @@ enum EffectiveBlocklistComposer {
         personalEntries: [PersonalBlocklistEntry]
     ) throws -> EffectiveBlocklistSnapshot {
         var effectiveEntriesByNumber: [Int64: EffectiveBlockedNumber] = [:]
-        let personalEntriesByNumber = Dictionary(
-            personalEntries
-                .sorted { lhs, rhs in
-                    if lhs.updatedAt != rhs.updatedAt {
-                        return lhs.updatedAt > rhs.updatedAt
-                    }
-                    return lhs.createdAt > rhs.createdAt
-                }
-                .map { ($0.phoneNumber, $0) },
-            uniquingKeysWith: { current, _ in current }
-        )
+        let personalEntriesByNumber = latestPersonalEntriesByNumber(personalEntries)
 
         for repositoryRecord in repositorySnapshot.records.sorted(by: { $0.phoneNumber < $1.phoneNumber }) {
             let personalEntry = personalEntriesByNumber[repositoryRecord.phoneNumber]
@@ -174,12 +164,72 @@ enum EffectiveBlocklistComposer {
         )
     }
 
-    static func searchNumbers(matching rawQuery: String, limit: Int = 100) throws -> EffectiveBlocklistSearchResponse {
-        let snapshot = try fetchSnapshot()
-        return searchNumbers(matching: rawQuery, in: snapshot, limit: limit)
+    nonisolated static func searchNumbers(matching rawQuery: String, limit: Int = 100) throws -> EffectiveBlocklistSearchResponse {
+        try searchNumbers(
+            matching: rawQuery,
+            personalEntries: PersonalBlocklistStore.shared.entries,
+            limit: limit
+        )
     }
 
-    static func searchNumbers(
+    /// Searches the repository records in SQLite (off the main thread when the
+    /// caller needs it) and merges personal entries in Swift, preserving the
+    /// exact/suffix/contains ranking used by the in-memory snapshot path.
+    nonisolated static func searchNumbers(
+        matching rawQuery: String,
+        personalEntries: [PersonalBlocklistEntry],
+        limit: Int = 100
+    ) throws -> EffectiveBlocklistSearchResponse {
+        let queryDigits = BlockedNumberRecord.normalizedDigits(from: rawQuery)
+        guard !queryDigits.isEmpty else {
+            return EffectiveBlocklistSearchResponse(queryDigits: "", results: [])
+        }
+
+        let repositoryRecords = try BlocklistDatabase.searchRecords(matchingDigits: queryDigits)
+        let personalEntriesByNumber = latestPersonalEntriesByNumber(personalEntries)
+        var results: [BlockedNumberSearchResult] = []
+        var matchedNumbers = Set<Int64>()
+
+        for repositoryRecord in repositoryRecords {
+            let personalEntry = personalEntriesByNumber[repositoryRecord.phoneNumber]
+            let source: BlockedNumberSearchResult.ResultSource = personalEntry == nil ? .repo : .combined
+            results.append(
+                BlockedNumberSearchResult(
+                    record: mergedRepositoryRecord(repositoryRecord, personalEntry: personalEntry),
+                    matchedDigits: queryDigits,
+                    matchKind: matchKind(for: repositoryRecord, queryDigits: queryDigits),
+                    source: source,
+                    personalEntry: personalEntry,
+                    effectiveAction: effectiveAction(for: source)
+                )
+            )
+            matchedNumbers.insert(repositoryRecord.phoneNumber)
+        }
+
+        for personalEntry in personalEntriesByNumber.values where !matchedNumbers.contains(personalEntry.phoneNumber) {
+            guard personalEntry.normalizedDigits.contains(queryDigits) else {
+                continue
+            }
+
+            results.append(
+                BlockedNumberSearchResult(
+                    record: personalOnlyRecord(for: personalEntry),
+                    matchedDigits: queryDigits,
+                    matchKind: matchKind(phoneNumber: personalEntry.phoneNumber, queryDigits: queryDigits),
+                    source: .personal,
+                    personalEntry: personalEntry,
+                    effectiveAction: .block
+                )
+            )
+        }
+
+        return EffectiveBlocklistSearchResponse(
+            queryDigits: queryDigits,
+            results: rankedResults(results, limit: limit)
+        )
+    }
+
+    nonisolated static func searchNumbers(
         matching rawQuery: String,
         in snapshot: EffectiveBlocklistSnapshot,
         limit: Int = 100
@@ -203,19 +253,119 @@ enum EffectiveBlocklistComposer {
                 effectiveAction: entry.action
             )
         }
-        let results = matchingResults
-            .sorted { lhs, rhs in
-                let lhsPriority = (matchPriority(lhs.matchKind), sourcePriority(lhs.source), lhs.record.phoneNumber)
-                let rhsPriority = (matchPriority(rhs.matchKind), sourcePriority(rhs.source), rhs.record.phoneNumber)
-                return lhsPriority < rhsPriority
-            }
-            .prefix(max(0, min(limit, 500)))
 
-        return EffectiveBlocklistSearchResponse(queryDigits: queryDigits, results: Array(results))
+        return EffectiveBlocklistSearchResponse(
+            queryDigits: queryDigits,
+            results: rankedResults(matchingResults, limit: limit)
+        )
+    }
+
+    /// Emits Call Directory entries in one ascending pass, merging the streamed
+    /// SQLite rows with the (small, in-memory) personal list. Nothing larger than
+    /// a single entry is retained, which keeps the extension under its memory cap.
+    nonisolated static func streamCallDirectoryEntries(
+        personalEntries: [PersonalBlocklistEntry],
+        readOnly: Bool = false,
+        onReady: () throws -> Void = {},
+        emit: (CallDirectoryEntry) throws -> Void
+    ) throws {
+        let personalEntriesByNumber = latestPersonalEntriesByNumber(personalEntries)
+        let personalNumbers = personalEntriesByNumber.keys.sorted()
+        let protectionMode = SpamBlockerShared.protectionMode
+        var personalIndex = 0
+
+        try BlocklistDatabase.streamCallDirectoryRows(readOnly: readOnly, onReady: onReady) { row in
+            while personalIndex < personalNumbers.count, personalNumbers[personalIndex] < row.phoneNumber {
+                try emit(CallDirectoryEntry(phoneNumber: personalNumbers[personalIndex], kind: .blocking))
+                personalIndex += 1
+            }
+
+            let personalEntry: PersonalBlocklistEntry?
+            if personalIndex < personalNumbers.count, personalNumbers[personalIndex] == row.phoneNumber {
+                personalEntry = personalEntriesByNumber[row.phoneNumber]
+                personalIndex += 1
+            } else {
+                personalEntry = nil
+            }
+
+            let kind: CallDirectoryEntry.Kind
+            if personalEntry != nil || protectionMode == .block {
+                kind = .blocking
+            } else {
+                kind = .identification(
+                    label: identificationLabel(
+                        displayName: row.displayName,
+                        category: row.category,
+                        personalEntry: personalEntry,
+                        phoneNumberE164: "+\(row.phoneNumber)"
+                    )
+                )
+            }
+
+            try emit(CallDirectoryEntry(phoneNumber: row.phoneNumber, kind: kind))
+        }
+
+        while personalIndex < personalNumbers.count {
+            try emit(CallDirectoryEntry(phoneNumber: personalNumbers[personalIndex], kind: .blocking))
+            personalIndex += 1
+        }
     }
 }
 
-private extension EffectiveBlocklistComposer {
+nonisolated private extension EffectiveBlocklistComposer {
+    static func latestPersonalEntriesByNumber(
+        _ personalEntries: [PersonalBlocklistEntry]
+    ) -> [Int64: PersonalBlocklistEntry] {
+        Dictionary(
+            personalEntries
+                .sorted { lhs, rhs in
+                    if lhs.updatedAt != rhs.updatedAt {
+                        return lhs.updatedAt > rhs.updatedAt
+                    }
+                    return lhs.createdAt > rhs.createdAt
+                }
+                .map { ($0.phoneNumber, $0) },
+            uniquingKeysWith: { current, _ in current }
+        )
+    }
+
+    static func rankedResults(
+        _ results: [BlockedNumberSearchResult],
+        limit: Int
+    ) -> [BlockedNumberSearchResult] {
+        Array(
+            results
+                .sorted { lhs, rhs in
+                    let lhsPriority = (matchPriority(lhs.matchKind), sourcePriority(lhs.source), lhs.record.phoneNumber)
+                    let rhsPriority = (matchPriority(rhs.matchKind), sourcePriority(rhs.source), rhs.record.phoneNumber)
+                    return lhsPriority < rhsPriority
+                }
+                .prefix(max(0, min(limit, 500)))
+        )
+    }
+
+    static func identificationLabel(
+        displayName: String,
+        category: String,
+        personalEntry: PersonalBlocklistEntry?,
+        phoneNumberE164: String
+    ) -> String {
+        let trimmedDisplayName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedDisplayName.isEmpty, trimmedDisplayName != phoneNumberE164 {
+            return trimmedDisplayName
+        }
+
+        if let personalEntry {
+            let trimmedPersonalName = personalEntry.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedPersonalName.isEmpty {
+                return trimmedPersonalName
+            }
+        }
+
+        let trimmedCategory = category.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedCategory.isEmpty ? "SpamSniper" : trimmedCategory
+    }
+
     static func mergedRepositoryRecord(
         _ repositoryRecord: BlockedNumberRecord,
         personalEntry: PersonalBlocklistEntry?
@@ -249,7 +399,9 @@ private extension EffectiveBlocklistComposer {
             confidence: repositoryRecord.confidence,
             aliases: repositoryRecord.aliases,
             tags: mergedTags(repositoryTags: repositoryRecord.tags, personalTags: personalEntry.tags),
-            notes: mergedNotes
+            notes: mergedNotes,
+            sourceBlocklistIDs: repositoryRecord.sourceBlocklistIDs,
+            sourceBlocklistTitles: repositoryRecord.sourceBlocklistTitles
         )
     }
 
@@ -282,11 +434,19 @@ private extension EffectiveBlocklistComposer {
         for record: BlockedNumberRecord,
         queryDigits: String
     ) -> BlockedNumberSearchResult.MatchKind {
-        if record.normalizedDigits == queryDigits {
+        matchKind(phoneNumber: record.phoneNumber, queryDigits: queryDigits)
+    }
+
+    static func matchKind(
+        phoneNumber: Int64,
+        queryDigits: String
+    ) -> BlockedNumberSearchResult.MatchKind {
+        let digits = "\(phoneNumber)"
+        if digits == queryDigits {
             return .exact
         }
 
-        return record.normalizedDigits.hasSuffix(queryDigits) ? .suffix : .contains
+        return digits.hasSuffix(queryDigits) ? .suffix : .contains
     }
 
     static func sourcePriority(_ source: BlockedNumberSearchResult.ResultSource) -> Int {

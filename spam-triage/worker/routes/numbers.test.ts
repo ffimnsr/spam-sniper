@@ -193,4 +193,29 @@ describe("handleCheckNumber", () => {
     expect(response.status).toBe(400);
     expect(body.error?.code).toBe("TURNSTILE_FAILED");
   });
+
+  it("forwards CF-Connecting-IP to Turnstile", async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response(
+          JSON.stringify({
+            success: true,
+            action: "check",
+            hostname: "example.com",
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await handleCheckNumber(checkRequest(), env);
+
+    const init = fetchMock.mock.calls[0]?.[1] as RequestInit | undefined;
+    const body = init?.body;
+    expect(body).toBeInstanceOf(URLSearchParams);
+    expect((body as URLSearchParams).get("remoteip")).toBe("203.0.113.1");
+  });
 });

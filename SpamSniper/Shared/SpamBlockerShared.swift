@@ -6,8 +6,8 @@
 import Foundation
 
 enum SpamBlockerShared {
-    static let appGroupIdentifier = "group.com.vastorigins.app.SpamSniper.shared"
-    static let extensionIdentifier = "com.vastorigins.app.SpamSniper.CallBlockerExtension"
+    nonisolated static let appGroupIdentifier = "group.com.vastorigins.app.SpamSniper.shared"
+    nonisolated static let extensionIdentifier = "com.vastorigins.app.SpamSniper.CallBlockerExtension"
 
     private static let isEnabledKey = "spamBlocker.isEnabled"
     private static let selectedBlocklistKey = "spamBlocker.selectedBlocklist"
@@ -17,7 +17,7 @@ enum SpamBlockerShared {
     private static let repositoriesKey = "spamBlocker.repositories"
     private static let activeRepositoryIDKey = "spamBlocker.activeRepositoryID"
     private static let activeRepositoryURLKey = "spamBlocker.activeRepositoryURL"
-    static let protectionModeKey = "spamBlocker.protectionMode"
+    nonisolated static let protectionModeKey = "spamBlocker.protectionMode"
     private static let syncDiagnosticsKey = "spamBlocker.syncDiagnostics"
 
     static var isEnabled: Bool {
@@ -40,7 +40,7 @@ enum SpamBlockerShared {
         ])
     }
 
-    static var protectionMode: ProtectionMode {
+    nonisolated static var protectionMode: ProtectionMode {
         get {
             guard let rawValue = sharedDefaults.string(forKey: protectionModeKey),
                   let mode = ProtectionMode(rawValue: rawValue) else {
@@ -243,7 +243,7 @@ enum SpamBlockerShared {
         }
     }
 
-    static var sharedDefaults: UserDefaults {
+    nonisolated static var sharedDefaults: UserDefaults {
         guard let defaults = UserDefaults(suiteName: appGroupIdentifier) else {
             fatalError("Unable to create shared defaults for app group \(appGroupIdentifier)")
         }

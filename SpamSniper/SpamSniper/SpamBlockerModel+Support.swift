@@ -4,6 +4,7 @@
 //
 
 import CallKit
+import Contacts
 import Foundation
 
 struct RefreshCoordinatorResult {
@@ -84,12 +85,17 @@ extension SpamBlockerModel {
         isSearchingNumbers = true
         defer { isSearchingNumbers = false }
 
-        do {
-            let response = try BlocklistSyncService.searchEffectiveNumbers(matching: rawQuery)
-            numberSearchResults = response.results
-        } catch {
-            numberSearchResults = []
-        }
+        // Querying and ranking can touch large tables; keep it off the main actor
+        // so the search field and results list never freeze.
+        let entriesForSearch = personalEntries
+        let response = await Task.detached(priority: .userInitiated) { () -> EffectiveBlocklistSearchResponse? in
+            try? BlocklistSyncService.searchEffectiveNumbers(
+                matching: rawQuery,
+                personalEntries: entriesForSearch
+            )
+        }.value
+
+        numberSearchResults = response?.results ?? []
 
         let totalCount = numberSearchResults.count
         if totalCount == 0 {
@@ -252,7 +258,9 @@ extension SpamBlockerModel {
         let refreshDate = Date()
         let repositoryFetch = try await BlocklistSyncService.fetchRepositoryResult()
         let selections = try BlocklistSyncService.resolveSelections(in: repositoryFetch.document)
-        let contactNumbers = await contactNumbersForSync()
+        let contactNumbers = await contactNumbersForSync(
+            selectedCountryCodes: selections.map(\.countryCode)
+        )
 
         let summary: BlocklistDatabaseSummary
         let didSync: Bool
@@ -331,15 +339,15 @@ extension SpamBlockerModel {
     }
 
     func userFacingMessage(for error: Error) -> String {
+        Self.userFacingMessage(for: error, contactsPermissionState: contactsPermissionState)
+    }
+
+    static func userFacingMessage(
+        for error: Error,
+        contactsPermissionState: ContactFilterSnapshot.PermissionState
+    ) -> String {
         if let syncError = error as? BlocklistSyncServiceError {
             return message(for: syncError)
-        }
-
-        if contactsPermissionState == .denied {
-            return """
-            Contacts access is turned off. Enable Contacts in Settings if you want SpamSniper \
-            to avoid blocking saved contacts.
-            """
         }
 
         let nsError = error as NSError
@@ -348,6 +356,17 @@ extension SpamBlockerModel {
             Turn on SpamSniper in Settings > Phone > Call Blocking & Identification \
             to finish setup.
             """
+        }
+
+        if nsError.domain == CNErrorDomain {
+            if contactsPermissionState == .denied {
+                return """
+                Contacts access is turned off. Enable Contacts in Settings if you want SpamSniper \
+                to avoid blocking saved contacts.
+                """
+            }
+
+            return "SpamSniper could not read your contacts. Check Contacts access in Settings and try again."
         }
 
         return "SpamSniper could not finish setup right now. Check your connection and iPhone settings, then try again."
@@ -374,7 +393,7 @@ extension SpamBlockerModel {
 }
 
 private extension SpamBlockerModel {
-    func message(for syncError: BlocklistSyncServiceError) -> String {
+    static func message(for syncError: BlocklistSyncServiceError) -> String {
         switch syncError {
         case .remoteBlocklistUnavailable:
             return """

@@ -94,6 +94,12 @@ enum BlocklistSyncService {
             return false
         }
 
+        // Signatures are verified during import, so a fresh cache can read the
+        // persisted trust result instead of downloading every blocklist again.
+        if let cachedStatus = cachedSignatureStatus(for: selections) {
+            return cachedStatus
+        }
+
         let publicKeyData: Data
         do {
             publicKeyData = try await currentPublicKeyData()
@@ -118,6 +124,26 @@ enum BlocklistSyncService {
             } catch {
                 return false
             }
+        }
+
+        return true
+    }
+
+    /// Reads the signature result stored at import time. Returns `nil` when the
+    /// stored state cannot be trusted (different selection, revoked key, or no
+    /// previous verified sync) so the caller falls back to the network check.
+    static func cachedSignatureStatus(for selections: [StoredBlocklistSelection]) -> Bool? {
+        guard !selections.isEmpty,
+              let summary = try? BlocklistDatabase.fetchSummary(),
+              summary.blocklistIDs == selections.map(\.id),
+              let state = try? BlocklistDatabase.signatureState(),
+              state.isVerified,
+              let fingerprint = state.keyFingerprint else {
+            return nil
+        }
+
+        guard activeRepository.isBuiltIn || SpamBlockerShared.isTrusted(fingerprint: fingerprint) else {
+            return nil
         }
 
         return true
@@ -150,34 +176,54 @@ enum BlocklistSyncService {
         var deduplicatedRecords: [Int64: BlockedNumberRecord] = [:]
         var sourceLabels: [String] = []
         var excludedNumbers = Set<Int64>()
+        let existingSummary = try BlocklistDatabase.fetchSummary()
+        let exclusionsFingerprint = contactFingerprint(contactNumbers)
+        let keyContext: (data: Data, fingerprint: String)?
 
-        for selection in selections {
-            let document = try await loadDocument(for: selection)
-            sourceLabels.append(document.source)
+        if selections.isEmpty {
+            keyContext = nil
+        } else {
+            let publicKeyContext: (data: Data, fingerprint: String)
+            do {
+                publicKeyContext = try await currentPublicKeyContext()
+            } catch let error as BlocklistSyncServiceError {
+                throw error
+            } catch {
+                throw BlocklistSyncServiceError.remoteBlocklistUnavailable(selections[0].title)
+            }
+            keyContext = publicKeyContext
 
-            for baseRecord in document.entries.compactMap(BlockedNumberRecord.from(document:)) {
-                if contactNumbers.contains(baseRecord.phoneNumber) {
-                    excludedNumbers.insert(baseRecord.phoneNumber)
-                    continue
-                }
+            let loaded = try await loadDocuments(
+                for: selections,
+                publicKeyData: publicKeyContext.data
+            )
+            let loadedDocuments = loaded.documents
+            let allNotModified = loaded.allNotModified
 
-                let record = BlockedNumberRecord(
-                    phoneNumber: baseRecord.phoneNumber,
-                    displayName: baseRecord.displayName,
-                    category: baseRecord.category,
-                    confidence: baseRecord.confidence,
-                    aliases: baseRecord.aliases,
-                    tags: baseRecord.tags,
-                    notes: baseRecord.notes,
-                    sourceBlocklistIDs: [selection.id],
-                    sourceBlocklistTitles: [selection.title]
+            // Every document and signature answered `304 Not Modified` and the
+            // import scope is identical, so the existing table is already what a
+            // rebuild would produce. Skip the delete/insert churn entirely.
+            if shouldSkipImport(
+                allDocumentsNotModified: allNotModified,
+                summary: existingSummary,
+                selections: selections,
+                contactFingerprint: exclusionsFingerprint
+            ) {
+                try BlocklistDatabase.persistSignatureState(
+                    keyFingerprint: publicKeyContext.fingerprint
                 )
+                return
+            }
 
-                if let existing = deduplicatedRecords[record.phoneNumber] {
-                    deduplicatedRecords[record.phoneNumber] = merge(record, with: existing)
-                } else {
-                    deduplicatedRecords[record.phoneNumber] = record
-                }
+            for (selection, document) in loadedDocuments {
+                sourceLabels.append(document.source)
+                accumulate(
+                    document: document,
+                    selection: selection,
+                    contactNumbers: contactNumbers,
+                    into: &deduplicatedRecords,
+                    excludedNumbers: &excludedNumbers
+                )
             }
         }
 
@@ -190,27 +236,127 @@ enum BlocklistSyncService {
                 source: combinedSourceLabel(from: sourceLabels),
                 syncedAt: Date(),
                 importedRepoEntryCount: records.count,
-                excludedContactCount: excludedNumbers.count
+                excludedContactCount: excludedNumbers.count,
+                excludedContactFingerprint: exclusionsFingerprint
             )
         )
+
+        if let keyContext {
+            try BlocklistDatabase.persistSignatureState(keyFingerprint: keyContext.fingerprint)
+        }
     }
 
-    static func fetchSnapshot() throws -> BlocklistSnapshot {
-        try BlocklistDatabase.initializeIfNeeded()
-        return try BlocklistDatabase.fetchSnapshot()
+    private static func loadDocuments(
+        for selections: [StoredBlocklistSelection],
+        publicKeyData: Data
+    ) async throws -> (
+        documents: [(selection: StoredBlocklistSelection, document: BlocklistDocument)],
+        allNotModified: Bool
+    ) {
+        var documents: [(selection: StoredBlocklistSelection, document: BlocklistDocument)] = []
+        var allNotModified = true
+
+        for selection in selections {
+            let loaded = try await loadDocument(for: selection, publicKeyData: publicKeyData)
+            allNotModified = allNotModified && loaded.wasNotModified
+            documents.append((selection, loaded.document))
+        }
+
+        return (documents, allNotModified)
     }
 
-    static func fetchEffectiveSnapshot() throws -> EffectiveBlocklistSnapshot {
-        try BlocklistDatabase.initializeIfNeeded()
-        return try EffectiveBlocklistComposer.fetchSnapshot()
+    /// `true` when a refresh can leave the existing rows untouched because every
+    /// download was a `304` and the import scope did not change.
+    static func shouldSkipImport(
+        allDocumentsNotModified: Bool,
+        summary: BlocklistDatabaseSummary,
+        selections: [StoredBlocklistSelection],
+        contactFingerprint: String
+    ) -> Bool {
+        allDocumentsNotModified
+            && summary.blocklistIDs == selections.map(\.id)
+            && summary.excludedContactFingerprint == contactFingerprint
     }
 
-    static func searchEffectiveNumbers(
+    private static func accumulate(
+        document: BlocklistDocument,
+        selection: StoredBlocklistSelection,
+        contactNumbers: Set<Int64>,
+        into deduplicatedRecords: inout [Int64: BlockedNumberRecord],
+        excludedNumbers: inout Set<Int64>
+    ) {
+        for baseRecord in document.entries.compactMap(BlockedNumberRecord.from(document:)) {
+            if contactNumbers.contains(baseRecord.phoneNumber) {
+                excludedNumbers.insert(baseRecord.phoneNumber)
+                continue
+            }
+
+            let record = BlockedNumberRecord(
+                phoneNumber: baseRecord.phoneNumber,
+                displayName: baseRecord.displayName,
+                category: baseRecord.category,
+                confidence: baseRecord.confidence,
+                aliases: baseRecord.aliases,
+                tags: baseRecord.tags,
+                notes: baseRecord.notes,
+                sourceBlocklistIDs: [selection.id],
+                sourceBlocklistTitles: [selection.title]
+            )
+
+            if let existing = deduplicatedRecords[record.phoneNumber] {
+                deduplicatedRecords[record.phoneNumber] = merge(record, with: existing)
+            } else {
+                deduplicatedRecords[record.phoneNumber] = record
+            }
+        }
+    }
+
+    static func fetchSnapshot(readOnly: Bool = false) throws -> BlocklistSnapshot {
+        if !readOnly {
+            try BlocklistDatabase.initializeIfNeeded()
+        }
+        return try BlocklistDatabase.fetchSnapshot(readOnly: readOnly)
+    }
+
+    static func fetchEffectiveSnapshot(readOnly: Bool = false) throws -> EffectiveBlocklistSnapshot {
+        if !readOnly {
+            try BlocklistDatabase.initializeIfNeeded()
+        }
+        return try EffectiveBlocklistComposer.fetchSnapshot(readOnly: readOnly)
+    }
+
+    nonisolated static func searchEffectiveNumbers(
         matching rawQuery: String,
+        personalEntries: [PersonalBlocklistEntry],
         limit: Int = 100
     ) throws -> EffectiveBlocklistSearchResponse {
         try BlocklistDatabase.initializeIfNeeded()
-        return try EffectiveBlocklistComposer.searchNumbers(matching: rawQuery, limit: limit)
+        return try EffectiveBlocklistComposer.searchNumbers(
+            matching: rawQuery,
+            personalEntries: personalEntries,
+            limit: limit
+        )
+    }
+
+    /// Streams Call Directory entries straight from SQLite, merging personal
+    /// entries on the fly, so the extension never holds the full blocklist in
+    /// memory. `onReady` runs after the query is prepared but before the first
+    /// row, which is when callers can safely clear existing entries.
+    nonisolated static func streamCallDirectoryEntries(
+        readOnly: Bool = true,
+        onReady: () throws -> Void = {},
+        emit: (CallDirectoryEntry) throws -> Void
+    ) throws {
+        if !readOnly {
+            try BlocklistDatabase.initializeIfNeeded()
+        }
+
+        try EffectiveBlocklistComposer.streamCallDirectoryEntries(
+            personalEntries: PersonalBlocklistStore.shared.entries,
+            readOnly: readOnly,
+            onReady: onReady,
+            emit: emit
+        )
     }
 
     static func fetchRepository() async throws -> BlocklistRepositoryDocument {
