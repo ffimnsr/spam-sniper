@@ -4,36 +4,10 @@ import XCTest
 @MainActor
 final class PhaseFiveSelectionPersistenceTests: XCTestCase {
     func testSwitchingRepositoriesRestoresSelectionsPerRepository() throws {
-        let repositoryA = StoredRepository(
-            validatedURL: URL(string: "https://example.com/repo-a/repo.json")!,
-            repoName: "Repository A",
-            id: "repo-a"
-        )
-        let repositoryB = StoredRepository(
-            validatedURL: URL(string: "https://example.com/repo-b/repo.json")!,
-            repoName: "Repository B",
-            id: "repo-b"
-        )
-        let documentA = makeRepositoryDocument(
-            name: "Repository A",
-            defaultBlocklistID: "PH/default",
-            countryCode: "PH",
-            countryName: "Philippines",
-            blocklists: [
-                makeBlocklistEntry(id: "PH/default", title: "Alpha Default", path: "PH/default.json"),
-                makeBlocklistEntry(id: "PH/secondary", title: "Zulu Secondary", path: "PH/secondary.json")
-            ]
-        )
-        let documentB = makeRepositoryDocument(
-            name: "Repository B",
-            defaultBlocklistID: "US/default",
-            countryCode: "US",
-            countryName: "United States",
-            blocklists: [
-                makeBlocklistEntry(id: "US/default", title: "Bravo Default", path: "US/default.json"),
-                makeBlocklistEntry(id: "US/secondary", title: "Charlie Secondary", path: "US/secondary.json")
-            ]
-        )
+        let repositoryA = makeRepositoryA()
+        let repositoryB = makeRepositoryB()
+        let documentA = makeDocumentA()
+        let documentB = makeDocumentB()
         let defaults = try XCTUnwrap(UserDefaults(suiteName: SpamBlockerShared.appGroupIdentifier))
 
         try withSharedSelectionState(
@@ -191,6 +165,48 @@ private extension PhaseFiveSelectionPersistenceTests {
             path: path,
             source: "Community",
             signatureURL: nil
+        )
+    }
+
+    func makeRepositoryA() -> StoredRepository {
+        StoredRepository(
+            validatedURL: URL(string: "https://example.com/repo-a/repo.json")!,
+            repoName: "Repository A",
+            id: "repo-a"
+        )
+    }
+
+    func makeRepositoryB() -> StoredRepository {
+        StoredRepository(
+            validatedURL: URL(string: "https://example.com/repo-b/repo.json")!,
+            repoName: "Repository B",
+            id: "repo-b"
+        )
+    }
+
+    func makeDocumentA() -> BlocklistRepositoryDocument {
+        makeRepositoryDocument(
+            name: "Repository A",
+            defaultBlocklistID: "PH/default",
+            countryCode: "PH",
+            countryName: "Philippines",
+            blocklists: [
+                makeBlocklistEntry(id: "PH/default", title: "Alpha Default", path: "PH/default.json"),
+                makeBlocklistEntry(id: "PH/secondary", title: "Zulu Secondary", path: "PH/secondary.json")
+            ]
+        )
+    }
+
+    func makeDocumentB() -> BlocklistRepositoryDocument {
+        makeRepositoryDocument(
+            name: "Repository B",
+            defaultBlocklistID: "US/default",
+            countryCode: "US",
+            countryName: "United States",
+            blocklists: [
+                makeBlocklistEntry(id: "US/default", title: "Bravo Default", path: "US/default.json"),
+                makeBlocklistEntry(id: "US/secondary", title: "Charlie Secondary", path: "US/secondary.json")
+            ]
         )
     }
 }

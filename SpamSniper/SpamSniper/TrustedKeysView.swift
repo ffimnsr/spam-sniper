@@ -91,7 +91,8 @@ struct TrustedKeysView: View {
     private func pendingDeletionMessage(for key: TrustedKey) -> String {
         let repositories = model.repositoriesUsingTrustedKey(key)
         let repositoryNames = repositories.map(\.displayName).joined(separator: ", ")
-        return "Deleting this key will clear the saved signing-key association for: \(repositoryNames). Those repositories must be revalidated or trusted again before they can sync."
+        return "Deleting this key will clear the saved signing-key association for: \(repositoryNames). "
+            + "Those repositories must be revalidated or trusted again before they can sync."
     }
 }
 
@@ -230,7 +231,8 @@ struct ImportKeySheet: View {
             try model.addTrustedKey(armoredData: armored, name: keyName)
             dismiss()
         } catch {
-            errorMessage = "Could not read the key: \(error.localizedDescription). Make sure it is a valid ASCII-armored OpenPGP public key."
+            errorMessage = "Could not read the key: \(error.localizedDescription). "
+                + "Make sure it is a valid ASCII-armored OpenPGP public key."
         }
         isImporting = false
     }

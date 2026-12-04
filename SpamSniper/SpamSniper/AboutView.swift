@@ -11,31 +11,43 @@ struct AboutView: View {
             Section("How It Works") {
                 detailRow(
                     title: "Contacts-aware filtering",
-                    detail: "SpamSniper requests Contacts access only to avoid blocking phone numbers that are already in your address book."
+                    detail: "SpamSniper requests Contacts access only to avoid blocking phone numbers "
+                        + "that are already in your address book."
                 )
                 detailRow(
                     title: "Repo-driven blocklists",
-                    detail: "The app reads a repository index, lets you choose country-specific lists, remembers selections per repository, and syncs their verified JSON entries into the shared on-device database."
+                    detail: "The app reads a repository index, lets you choose country-specific lists, "
+                        + "remembers selections per repository, and syncs their verified JSON entries "
+                        + "into the shared on-device database."
                 )
                 detailRow(
                     title: "Personal blocklist entries",
-                    detail: "Numbers you add manually are merged into the same final blocking feed the Call Directory extension consumes, even when they are not present in a synced repository."
+                    detail: "Numbers you add manually are merged into the same final blocking feed "
+                        + "the Call Directory extension consumes, even when they are not present "
+                        + "in a synced repository."
                 )
                 detailRow(
                     title: "How blocking data is composed",
-                    detail: "SpamSniper keeps repository selections per source, combines synced repository numbers with your personal entries, collapses duplicates by phone number, excludes saved contacts only from repository sync imports, and keeps personal notes and tags available in search."
+                    detail: "SpamSniper keeps repository selections per source, combines synced "
+                        + "repository numbers with your personal entries, collapses duplicates by "
+                        + "phone number, excludes saved contacts only from repository sync imports, "
+                        + "and keeps personal notes and tags available in search."
                 )
                 detailRow(
                     title: "System-level call blocking",
-                    detail: "The Call Directory extension hands the final merged blocking feed to iOS so matching calls can be blocked by the system."
+                    detail: "The Call Directory extension hands the final merged blocking feed to iOS "
+                        + "so matching calls can be blocked by the system."
                 )
                 detailRow(
                     title: "Daily sync-ready",
-                    detail: "SpamSniper refreshes blocklist data on a daily cadence while launching or returning to the foreground so your selected country lists stay current."
+                    detail: "SpamSniper refreshes blocklist data on a daily cadence while launching "
+                        + "or returning to the foreground so your selected country lists stay current."
                 )
                 detailRow(
                     title: "Signature verification boundaries",
-                    detail: "SpamSniper verifies repository metadata and downloaded blocklist files before import. Personal entries stay local to your devices and are not signature-verified content."
+                    detail: "SpamSniper verifies repository metadata and downloaded blocklist files "
+                        + "before import. Personal entries stay local to your devices and are not "
+                        + "signature-verified content."
                 )
             }
 

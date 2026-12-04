@@ -11,26 +11,29 @@ final class CallDirectoryHandler: CXCallDirectoryProvider {
         context.delegate = self
 
         if context.isIncremental {
+            // Incremental requests only replace what we remove, so clear both
+            // stored categories. Otherwise stale labels survive a mode switch.
             context.removeAllBlockingEntries()
+            context.removeAllIdentificationEntries()
         }
 
-        guard SpamBlockerShared.isEnabled else {
+        guard SpamBlockerShared.isEnabled,
+              let snapshot = try? BlocklistSyncService.fetchEffectiveSnapshot() else {
             context.completeRequest()
             return
         }
 
-        let snapshot = try? BlocklistSyncService.fetchEffectiveSnapshot()
-        let blockingNumbers = snapshot?.blockedNumbers ?? SpamBlockerShared.blockedNumbers
-
-        for phoneNumber in blockingNumbers {
-            context.addBlockingEntry(withNextSequentialPhoneNumber: phoneNumber)
-        }
-
-        if let snapshot {
-            for identificationEntry in snapshot.identificationEntries {
+        // iOS requires every entry to have a greater phone number than the one
+        // before it, across blocking and identification entries alike. The
+        // payload is already sorted together, so emit it in a single pass.
+        for entry in snapshot.callDirectoryEntries {
+            switch entry.kind {
+            case .blocking:
+                context.addBlockingEntry(withNextSequentialPhoneNumber: entry.phoneNumber)
+            case let .identification(label):
                 context.addIdentificationEntry(
-                    withNextSequentialPhoneNumber: identificationEntry.phoneNumber,
-                    label: identificationEntry.label
+                    withNextSequentialPhoneNumber: entry.phoneNumber,
+                    label: label
                 )
             }
         }

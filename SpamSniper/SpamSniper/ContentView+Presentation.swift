@@ -93,7 +93,12 @@ extension ContentView {
             return nil
         case .stale:
             if let syncDate = model.syncDiagnostics.lastSuccessfulSyncAt {
-                return "The last successful sync was \(SpamBlockerModel.syncFormatter.localizedString(for: syncDate, relativeTo: Date())). Open Sync Diagnostics or run Sync Now."
+                let relativeDate = SpamBlockerModel.syncFormatter.localizedString(
+                    for: syncDate,
+                    relativeTo: Date()
+                )
+                return "The last successful sync was \(relativeDate). "
+                    + "Open Sync Diagnostics or run Sync Now."
             }
             return "Open Sync Diagnostics or run Sync Now."
         case .neverSynced:

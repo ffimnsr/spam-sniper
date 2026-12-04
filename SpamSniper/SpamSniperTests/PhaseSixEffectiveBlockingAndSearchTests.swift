@@ -193,6 +193,59 @@ final class PhaseSixEffectiveBlockingAndSearchTests: XCTestCase {
         XCTAssertEqual(response.queryDigits, "1234")
         XCTAssertTrue(response.results.isEmpty)
     }
+
+    func testCallDirectoryEntriesInterleaveBlockingAndIdentificationInAscendingOrder() throws {
+        let originalMode = SpamBlockerShared.protectionMode
+        SpamBlockerShared.protectionMode = .labelOnly
+        defer { SpamBlockerShared.protectionMode = originalMode }
+
+        let snapshot = try composeSnapshot(
+            repositoryRecords: [
+                makeRepositoryRecord(phoneNumber: 1_555_000_1000, displayName: "Repo Low"),
+                makeRepositoryRecord(phoneNumber: 1_555_000_3000, displayName: "Repo High")
+            ],
+            personalEntries: [
+                makePersonalEntry(phoneNumber: 1_555_000_2000, displayName: "Personal Middle"),
+                makePersonalEntry(phoneNumber: 1_555_000_4000, displayName: "Personal Highest")
+            ]
+        )
+
+        XCTAssertEqual(
+            snapshot.callDirectoryEntries.map(\.phoneNumber),
+            [1_555_000_1000, 1_555_000_2000, 1_555_000_3000, 1_555_000_4000]
+        )
+        XCTAssertEqual(
+            snapshot.callDirectoryEntries.map(\.kind),
+            [
+                .identification(label: "Repo Low"),
+                .blocking,
+                .identification(label: "Repo High"),
+                .blocking
+            ]
+        )
+    }
+
+    func testCallDirectoryEntriesInBlockModeAreAllAscendingBlockingEntries() throws {
+        let originalMode = SpamBlockerShared.protectionMode
+        SpamBlockerShared.protectionMode = .block
+        defer { SpamBlockerShared.protectionMode = originalMode }
+
+        let snapshot = try composeSnapshot(
+            repositoryRecords: [
+                makeRepositoryRecord(phoneNumber: 1_555_000_3000, displayName: "Repo"),
+                makeRepositoryRecord(phoneNumber: 1_555_000_1000, displayName: "Repo Low")
+            ],
+            personalEntries: [
+                makePersonalEntry(phoneNumber: 1_555_000_2000, displayName: "Personal")
+            ]
+        )
+
+        XCTAssertEqual(
+            snapshot.callDirectoryEntries.map(\.phoneNumber),
+            [1_555_000_1000, 1_555_000_2000, 1_555_000_3000]
+        )
+        XCTAssertTrue(snapshot.callDirectoryEntries.allSatisfy { $0.kind == .blocking })
+    }
 }
 
 private extension PhaseSixEffectiveBlockingAndSearchTests {

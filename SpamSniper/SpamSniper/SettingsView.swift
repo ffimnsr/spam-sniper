@@ -45,7 +45,10 @@ struct SettingsView: View {
         } header: {
             Text("Repo Protection Mode")
         } footer: {
-            Text("Choose whether synced repository entries should block calls or only label them in iOS. Personal entries continue blocking in either mode.")
+            Text(
+                "Choose whether synced repository entries should block calls or only label them in iOS. "
+                    + "Personal entries continue blocking in either mode."
+            )
                 .font(.footnote)
         }
     }
@@ -77,7 +80,11 @@ struct SettingsView: View {
         } header: {
             Text("Repositories")
         } footer: {
-            Text("Tap a repository to make it active. SpamSniper restores that repository’s saved blocklist selections when you switch. Tap ••• to edit. Swipe left to delete custom repositories.")
+            Text(
+                "Tap a repository to make it active. SpamSniper restores that repository’s saved "
+                    + "blocklist selections when you switch. Tap ••• to edit. "
+                    + "Swipe left to delete custom repositories."
+            )
                 .font(.footnote)
         }
     }
@@ -115,7 +122,10 @@ struct SettingsView: View {
                 }
             }
         } footer: {
-            Text("Review the last successful sync, fallback usage, imported counts, contacts exclusions, signing-key fingerprint, and extension reload state.")
+            Text(
+                "Review the last successful sync, fallback usage, imported counts, contacts exclusions, "
+                    + "signing-key fingerprint, and extension reload state."
+            )
                 .font(.footnote)
         }
     }

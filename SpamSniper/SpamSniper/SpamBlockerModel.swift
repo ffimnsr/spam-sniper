@@ -94,6 +94,14 @@ final class SpamBlockerModel {
     var numberSearchMessage: String?
     var syncDiagnostics = SpamBlockerShared.syncDiagnostics
 
+    /// The refresh currently running, used to serialize automatic refreshes and
+    /// manual syncs so they never write the database or reload the extension
+    /// at the same time.
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    /// Incremented for each started refresh so a finishing task only clears the
+    /// slot it owns.
+    @ObservationIgnored private var refreshGeneration = 0
+
     // MARK: - Personal Blocklist
 
     /// The user's personal blocklist store (iCloud-backed).
@@ -107,19 +115,7 @@ final class SpamBlockerModel {
     }
 
     func refresh() async {
-        refreshStoredState()
-        applyCachedEffectiveSnapshotIfAvailable()
-
-        do {
-            let result = try await coordinatedRefresh(forceSync: false)
-            applyRefreshResult(result)
-            errorMessage = nil
-        } catch {
-            extensionStatus = fallbackExtensionStatus(for: error)
-            let message = userFacingMessage(for: error)
-            errorMessage = message
-            recordSyncAttemptFailure(message: message)
-        }
+        await runRefresh(forceSync: false)
     }
 
     func syncNow() async {
@@ -128,22 +124,57 @@ final class SpamBlockerModel {
         isManualSyncInProgress = true
         defer { isManualSyncInProgress = false }
 
+        await runRefresh(forceSync: true)
+    }
+
+    /// Runs a refresh through a single slot so overlapping triggers (launch task,
+    /// scene activation, contacts changes, manual sync) do not interleave.
+    private func runRefresh(forceSync: Bool) async {
+        if let refreshTask {
+            await refreshTask.value
+            // A manual sync still needs to run after an automatic refresh so the
+            // user's forced sync is not silently dropped.
+            guard forceSync else { return }
+        }
+
+        refreshGeneration += 1
+        let generation = refreshGeneration
+        let task = Task { @MainActor in
+            await self.performRefresh(forceSync: forceSync)
+        }
+        refreshTask = task
+        await task.value
+
+        if refreshGeneration == generation {
+            refreshTask = nil
+        }
+    }
+
+    private func performRefresh(forceSync: Bool) async {
         refreshStoredState()
         applyCachedEffectiveSnapshotIfAvailable()
 
         do {
-            let result = try await coordinatedRefresh(forceSync: true)
+            let result = try await coordinatedRefresh(forceSync: forceSync)
             applyRefreshResult(result)
+            errorMessage = nil
 
-            let syncStatus = manualSyncStatus(for: result)
-            lastManualSyncStatus = syncStatus
-            errorMessage = syncStatus.style == .failure ? syncStatus.message : nil
+            if forceSync {
+                let syncStatus = manualSyncStatus(for: result)
+                lastManualSyncStatus = syncStatus
+                if syncStatus.style == .failure {
+                    errorMessage = syncStatus.message
+                }
+            }
         } catch {
             extensionStatus = fallbackExtensionStatus(for: error)
             let message = userFacingMessage(for: error)
             errorMessage = message
             recordSyncAttemptFailure(message: message)
-            lastManualSyncStatus = manualSyncStatus(for: error, fallbackMessage: message)
+
+            if forceSync {
+                lastManualSyncStatus = manualSyncStatus(for: error, fallbackMessage: message)
+            }
         }
     }
 
@@ -197,6 +228,12 @@ final class SpamBlockerModel {
     }
 
     func toggleBlocklistSelection(_ entry: BlocklistCatalogEntry) async {
+        // Wait for any in-flight refresh so the selection is computed against
+        // the latest repository catalog and the sync does not overlap it.
+        if let refreshTask {
+            await refreshTask.value
+        }
+
         isRefreshingBlocklists = true
         errorMessage = nil
 

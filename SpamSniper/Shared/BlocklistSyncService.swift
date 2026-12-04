@@ -82,6 +82,12 @@ struct RepositoryFetchResult {
     }
 }
 
+struct BlocklistRefreshOutcome {
+    let summary: BlocklistDatabaseSummary
+    /// `true` when the local database was rebuilt from the selected blocklists.
+    let didSync: Bool
+}
+
 enum BlocklistSyncService {
     static func signatureStatus(for selections: [StoredBlocklistSelection]) async -> Bool {
         guard !selections.isEmpty else {
@@ -117,26 +123,22 @@ enum BlocklistSyncService {
         return true
     }
 
-    static func refreshIfNeeded(excluding contactNumbers: Set<Int64> = []) async throws -> BlocklistDatabaseSummary {
-        try BlocklistDatabase.initializeIfNeeded()
-
-        let repository = try await fetchRepository()
-        let selections = try resolveSelections(in: repository)
-        return try await refreshIfNeeded(using: selections, excluding: contactNumbers)
-    }
-
     static func refreshIfNeeded(
         using selections: [StoredBlocklistSelection],
         excluding contactNumbers: Set<Int64> = []
-    ) async throws -> BlocklistDatabaseSummary {
+    ) async throws -> BlocklistRefreshOutcome {
         try BlocklistDatabase.initializeIfNeeded()
 
         let currentSummary = try BlocklistDatabase.fetchSummary()
-        if shouldRefresh(summary: currentSummary, selectedBlocklistIDs: selections.map(\.id)) {
+        let didSync = shouldRefresh(summary: currentSummary, selectedBlocklistIDs: selections.map(\.id))
+        if didSync {
             try await refreshNow(using: selections, excluding: contactNumbers)
         }
 
-        return try BlocklistDatabase.fetchSummary()
+        return BlocklistRefreshOutcome(
+            summary: try BlocklistDatabase.fetchSummary(),
+            didSync: didSync
+        )
     }
 
     static func refreshNow(
@@ -182,12 +184,14 @@ enum BlocklistSyncService {
         let records = deduplicatedRecords.values.sorted { $0.phoneNumber < $1.phoneNumber }
         try BlocklistDatabase.replaceEntries(
             records,
-            blocklistIDs: selections.map(\.id),
-            blocklistTitles: selections.map(\.title),
-            source: combinedSourceLabel(from: sourceLabels),
-            syncedAt: Date(),
-            importedRepoEntryCount: records.count,
-            excludedContactCount: excludedNumbers.count
+            metadata: BlocklistWriteMetadata(
+                blocklistIDs: selections.map(\.id),
+                blocklistTitles: selections.map(\.title),
+                source: combinedSourceLabel(from: sourceLabels),
+                syncedAt: Date(),
+                importedRepoEntryCount: records.count,
+                excludedContactCount: excludedNumbers.count
+            )
         )
     }
 

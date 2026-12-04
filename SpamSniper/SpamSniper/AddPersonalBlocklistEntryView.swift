@@ -29,7 +29,11 @@ struct AddPersonalBlocklistEntryView: View {
                 } header: {
                     Text("Phone Number")
                 } footer: {
-                    Text("Enter with country code, e.g. +1 555 000 1234. Saved personal entries are merged into the final blocking feed the extension reloads.")
+                    Text(
+                        "Enter with country code, e.g. +1 555 000 1234. "
+                            + "Saved personal entries are merged into the final blocking feed "
+                            + "the extension reloads."
+                    )
                         .font(.footnote)
                 }
 

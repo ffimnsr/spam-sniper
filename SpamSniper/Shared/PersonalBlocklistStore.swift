@@ -125,6 +125,12 @@ final class PersonalBlocklistStore {
     }()
     private var isObserving = false
 
+    /// In-memory copy of the decoded entries. The getter is hit repeatedly
+    /// (e.g. when composing the effective blocklist), so decoding from
+    /// storage on every read is avoided.
+    private let cacheLock = NSLock()
+    private var cachedEntries: [PersonalBlocklistEntry]?
+
     private init() {
         encoder.dateEncodingStrategy = .iso8601
         decoder.dateDecodingStrategy = .iso8601
@@ -302,6 +308,16 @@ final class PersonalBlocklistStore {
     // MARK: Private helpers
 
     private func load() -> [PersonalBlocklistEntry] {
+        if let cached = cachedEntriesLocked() {
+            return cached
+        }
+
+        let decoded = loadFromStorage()
+        setCachedEntries(decoded)
+        return decoded
+    }
+
+    private func loadFromStorage() -> [PersonalBlocklistEntry] {
         // Prefer iCloud KV; fall back to local UserDefaults
         if let store = iCloudStore,
            let data = store.data(forKey: storeKey),
@@ -317,11 +333,31 @@ final class PersonalBlocklistStore {
 
     private func save(_ entries: [PersonalBlocklistEntry]) {
         guard let data = try? encoder.encode(entries) else { return }
+
+        setCachedEntries(entries)
         if let store = iCloudStore {
             store.set(data, forKey: storeKey)
             store.synchronize()
         }
         local.set(data, forKey: storeKey)
+    }
+
+    private func cachedEntriesLocked() -> [PersonalBlocklistEntry]? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return cachedEntries
+    }
+
+    private func setCachedEntries(_ entries: [PersonalBlocklistEntry]) {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        cachedEntries = entries
+    }
+
+    private func invalidateCachedEntries() {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        cachedEntries = nil
     }
 
     @objc private func iCloudDidChange(_ notification: Notification) {
@@ -348,6 +384,8 @@ final class PersonalBlocklistStore {
         } else {
             local.removeObject(forKey: storeKey)
         }
+
+        invalidateCachedEntries()
     }
 
     private static var isRunningUnitTests: Bool {
@@ -427,6 +465,12 @@ private struct PersonalBlocklistTransferRecord: Codable {
         }
 
         let normalizedID = id?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedID: String
+        if let normalizedID, !normalizedID.isEmpty {
+            resolvedID = normalizedID
+        } else {
+            resolvedID = UUID().uuidString
+        }
         let normalizedTags = (tags ?? [])
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -434,7 +478,7 @@ private struct PersonalBlocklistTransferRecord: Codable {
         let updatedAt = updatedAt ?? createdAt
 
         return PersonalBlocklistEntry(
-            id: normalizedID?.isEmpty == false ? normalizedID! : UUID().uuidString,
+            id: resolvedID,
             phoneNumber: number,
             displayName: displayName ?? "",
             notes: notes ?? "",

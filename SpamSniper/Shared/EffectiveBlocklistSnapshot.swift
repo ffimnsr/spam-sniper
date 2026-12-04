@@ -25,6 +25,21 @@ struct EffectiveBlockedNumber: Identifiable, Equatable {
     }
 }
 
+/// A single entry the Call Directory extension must hand to iOS.
+///
+/// iOS expects blocking and identification entries to be added in one
+/// ascending phone-number sequence, so the payload is pre-sorted across
+/// both kinds instead of being emitted in two separate loops.
+struct CallDirectoryEntry: Equatable {
+    enum Kind: Equatable {
+        case blocking
+        case identification(label: String)
+    }
+
+    let phoneNumber: Int64
+    let kind: Kind
+}
+
 struct EffectiveBlocklistSnapshot {
     let entries: [EffectiveBlockedNumber]
     let blocklistIDs: [String]
@@ -58,6 +73,23 @@ struct EffectiveBlocklistSnapshot {
         entries
             .filter { $0.action == .identify }
             .map { ($0.phoneNumber, $0.identificationLabel) }
+    }
+
+    /// Blocking and identification entries in the single ascending order iOS requires.
+    var callDirectoryEntries: [CallDirectoryEntry] {
+        entries
+            .map { entry in
+                switch entry.action {
+                case .block:
+                    return CallDirectoryEntry(phoneNumber: entry.phoneNumber, kind: .blocking)
+                case .identify:
+                    return CallDirectoryEntry(
+                        phoneNumber: entry.phoneNumber,
+                        kind: .identification(label: entry.identificationLabel)
+                    )
+                }
+            }
+            .sorted { $0.phoneNumber < $1.phoneNumber }
     }
 
     var totalEntries: Int {
